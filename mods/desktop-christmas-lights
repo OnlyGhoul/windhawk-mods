@@ -1,0 +1,384 @@
+// ==WindhawkMod==
+// @id              desktop-christmas-lights
+// @name            Desktop Top Christmas Lights
+// @description     Displays animated Christmas lights along the top of the screen unless a window is full-screen or maximized.
+// @version         1.1
+// @author          OnlyGhoul
+// @github          https://github.com/OnlyGhoul
+// @include         explorer.exe
+// @compilerOptions -lgdi32 -luser32
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# Desktop Top Christmas Lights
+
+Draws a scalloped wire and animated twinkling Christmas bulbs across the top of the primary display. Stays visible on the Desktop and while normal (non-full-screen) windows are open, and hides when a window is full-screen or maximized.
+
+## Features
+- Animated chasing/twinkling bulbs along the top edge.
+- Stays visible when non-full-screen `.exe` windows are active.
+- Automatically hides when a foreground window is full-screen or maximized.
+- Configurable bulb spacing, size, and animation speed.
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- BulbSpacing: 48
+  $name: Bulb spacing (pixels)
+  $description: Horizontal distance between bulbs along the top edge.
+- BulbRadius: 8
+  $name: Bulb radius (pixels)
+  $description: Radius of each Christmas light bulb.
+- AnimationSpeedMs: 350
+  $name: Animation interval (ms)
+  $description: Time between animation frames in milliseconds (lower is faster).
+- HideWhenFullscreenOrMaximized: true
+  $name: Hide when foreground window is full-screen or maximized
+  $description: Hides the lights when the active window is maximized or occupies the full screen.
+*/
+// ==/WindhawkModSettings==
+
+#include <windows.h>
+#include <algorithm>
+#include <cmath>
+#include <vector>
+#include <atomic>
+
+namespace {
+
+struct Settings {
+    int bulbSpacing = 48;
+    int bulbRadius = 8;
+    int animationSpeedMs = 350;
+    bool hideWhenFullscreenOrMaximized = true;
+};
+
+Settings g_settings;
+std::atomic<bool> g_unloading{false};
+HANDLE g_thread = nullptr;
+DWORD g_threadId = 0;
+HWND g_overlayWnd = nullptr;
+UINT g_animStep = 0;
+
+constexpr wchar_t kOverlayClassName[] = L"Windhawk_DesktopChristmasLights_Overlay";
+constexpr UINT_PTR kTimerAnim = 1;
+constexpr UINT_PTR kTimerVisibility = 2;
+
+void LoadSettings() {
+    g_settings.bulbSpacing = Wh_GetIntSetting(L"BulbSpacing");
+    if (g_settings.bulbSpacing < 16) g_settings.bulbSpacing = 16;
+
+    g_settings.bulbRadius = Wh_GetIntSetting(L"BulbRadius");
+    if (g_settings.bulbRadius < 3) g_settings.bulbRadius = 3;
+
+    g_settings.animationSpeedMs = Wh_GetIntSetting(L"AnimationSpeedMs");
+    if (g_settings.animationSpeedMs < 50) g_settings.animationSpeedMs = 50;
+
+    g_settings.hideWhenFullscreenOrMaximized = Wh_GetIntSetting(L"HideWhenFullscreenOrMaximized") != 0;
+}
+
+bool IsWindowFullscreenOrMaximized(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return false;
+    }
+
+    WINDOWPLACEMENT wp = { sizeof(wp) };
+    if (GetWindowPlacement(hwnd, &wp) && wp.showCmd == SW_SHOWMAXIMIZED) {
+        return true;
+    }
+
+    RECT rect = {};
+    if (GetWindowRect(hwnd, &rect)) {
+        int screenW = GetSystemMetrics(SM_CXSCREEN);
+        int screenH = GetSystemMetrics(SM_CYSCREEN);
+        if (rect.left <= 0 && rect.top <= 0 && rect.right >= screenW && rect.bottom >= screenH) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool ShouldShowOverlay(HWND overlayHwnd) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == overlayHwnd) {
+        return true;
+    }
+
+    wchar_t className[64] = {};
+    GetClassNameW(fg, className, ARRAYSIZE(className));
+
+    // Windows Desktop is typically Progman or WorkerW
+    if (wcscmp(className, L"Progman") == 0 || wcscmp(className, L"WorkerW") == 0) {
+        return true;
+    }
+
+    if (g_settings.hideWhenFullscreenOrMaximized && IsWindowFullscreenOrMaximized(fg)) {
+        return false;
+    }
+
+    return true;
+}
+
+void UpdateOverlayBounds(HWND hwnd) {
+    int screenW = GetSystemMetrics(SM_CXSCREEN);
+    int height = g_settings.bulbRadius * 4 + 16;
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        screenW,
+        height,
+        SWP_NOACTIVATE | SWP_NOOWNERZORDER
+    );
+}
+
+void PaintLights(HWND hwnd, HDC hdc, int width, int height) {
+    // Create an off-screen 32-bit ARGB DIB section for smooth alpha blending
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP dib = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ oldBmp = SelectObject(memDC, dib);
+
+    // Clear canvas to transparent black
+    if (bits) {
+        memset(bits, 0, static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+    }
+
+    // Draw dark green wire along the top
+    HPEN wirePen = CreatePen(PS_SOLID, 2, RGB(24, 70, 36));
+    HGDIOBJ oldPen = SelectObject(memDC, wirePen);
+    HGDIOBJ oldBrush = SelectObject(memDC, GetStockObject(HOLLOW_BRUSH));
+
+    int spacing = g_settings.bulbSpacing;
+    int r = g_settings.bulbRadius;
+    int wireY = 4;
+    int sag = std::max(4, r);
+
+    int count = width / spacing + 2;
+    for (int i = 0; i < count; ++i) {
+        int x1 = i * spacing;
+        int x2 = (i + 1) * spacing;
+        int midX = (x1 + x2) / 2;
+
+        POINT pts[3] = {
+            { x1, wireY },
+            { midX, wireY + sag },
+            { x2, wireY }
+        };
+        Polyline(memDC, pts, 3);
+    }
+
+    // Palette of classic Christmas bulb colors (0x00BBGGRR for COLORREF)
+    static const COLORREF kPalette[] = {
+        RGB(255, 55, 55),   // Red
+        RGB(60, 220, 90),   // Green
+        RGB(255, 205, 50),  // Warm Gold/Yellow
+        RGB(65, 165, 255),  // Ice Blue
+        RGB(255, 95, 210)   // Berry Magenta
+    };
+    constexpr int kPaletteCount = ARRAYSIZE(kPalette);
+
+    for (int i = 0; i < count; ++i) {
+        int x1 = i * spacing;
+        int x2 = (i + 1) * spacing;
+        int cx = (x1 + x2) / 2;
+        int cy = wireY + sag + r + 2;
+
+        // Socket cap
+        RECT cap = { cx - r / 2 - 1, cy - r - 3, cx + r / 2 + 1, cy - r + 1 };
+        HBRUSH capBrush = CreateSolidBrush(RGB(40, 44, 48));
+        FillRect(memDC, &cap, capBrush);
+        DeleteObject(capBrush);
+
+        // Twinkle/chase brightness modulation
+        int phase = (i + static_cast<int>(g_animStep)) % 4;
+        double brightness = (phase == 0) ? 1.0 : (phase == 1) ? 0.85 : (phase == 2) ? 0.55 : 0.72;
+
+        COLORREF base = kPalette[i % kPaletteCount];
+        BYTE cr = static_cast<BYTE>(std::min<double>(255.0, GetRValue(base) * brightness));
+        BYTE cg = static_cast<BYTE>(std::min<double>(255.0, GetGValue(base) * brightness));
+        BYTE cb = static_cast<BYTE>(std::min<double>(255.0, GetBValue(base) * brightness));
+
+        HBRUSH bulbBrush = CreateSolidBrush(RGB(cr, cg, cb));
+        HPEN bulbPen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+        SelectObject(memDC, bulbBrush);
+        SelectObject(memDC, bulbPen);
+
+        Ellipse(memDC, cx - r, cy - r, cx + r, cy + r);
+
+        // Small specular highlight dot
+        int hr = std::max(2, r / 3);
+        HBRUSH hiBrush = CreateSolidBrush(RGB(255, 255, 255));
+        SelectObject(memDC, hiBrush);
+        Ellipse(memDC, cx - r / 2, cy - r / 2, cx - r / 2 + hr, cy - r / 2 + hr);
+
+        DeleteObject(hiBrush);
+        DeleteObject(bulbPen);
+        DeleteObject(bulbBrush);
+    }
+
+    // Ensure non-zero alpha on drawn pixels so UpdateLayeredWindow renders them
+    if (bits) {
+        DWORD* px = static_cast<DWORD*>(bits);
+        size_t totalPixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        for (size_t idx = 0; idx < totalPixels; ++idx) {
+            DWORD c = px[idx];
+            if ((c & 0x00FFFFFF) != 0) {
+                px[idx] = (0xFFu << 24) | (c & 0x00FFFFFF);
+            }
+        }
+    }
+
+    POINT ptSrc = { 0, 0 };
+    SIZE szWnd = { width, height };
+    POINT ptDst = { 0, 0 };
+    BLENDFUNCTION blend = {};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+
+    UpdateLayeredWindow(hwnd, hdc, &ptDst, &szWnd, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
+
+    SelectObject(memDC, oldBrush);
+    SelectObject(memDC, oldPen);
+    DeleteObject(wirePen);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(dib);
+    DeleteDC(memDC);
+}
+
+LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            SetTimer(hwnd, kTimerAnim, g_settings.animationSpeedMs, nullptr);
+            SetTimer(hwnd, kTimerVisibility, 200, nullptr);
+            return 0;
+        }
+        case WM_TIMER: {
+            if (wParam == kTimerVisibility) {
+                bool shouldShow = !g_unloading.load() && ShouldShowOverlay(hwnd);
+                ShowWindow(hwnd, shouldShow ? SW_SHOWNOACTIVATE : SW_HIDE);
+            } else if (wParam == kTimerAnim) {
+                if (!g_unloading.load() && IsWindowVisible(hwnd)) {
+                    ++g_animStep;
+                    UpdateOverlayBounds(hwnd);
+                    HDC hdc = GetDC(hwnd);
+                    if (hdc) {
+                        int w = GetSystemMetrics(SM_CXSCREEN);
+                        int h = g_settings.bulbRadius * 4 + 16;
+                        PaintLights(hwnd, hdc, w, h);
+                        ReleaseDC(hwnd, hdc);
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_DISPLAYCHANGE: {
+            UpdateOverlayBounds(hwnd);
+            return 0;
+        }
+        case WM_DESTROY: {
+            KillTimer(hwnd, kTimerAnim);
+            KillTimer(hwnd, kTimerVisibility);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+DWORD WINAPI OverlayThreadProc(LPVOID) {
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    wc.lpfnWndProc = OverlayWndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = kOverlayClassName;
+    RegisterClassExW(&wc);
+
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = g_settings.bulbRadius * 4 + 16;
+
+    // WS_EX_LAYERED + WS_EX_TRANSPARENT + WS_EX_TOPMOST + WS_EX_TOOLWINDOW
+    // Click-through overlay that never steals focus or appears in Alt+Tab/Taskbar
+    g_overlayWnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        kOverlayClassName,
+        L"",
+        WS_POPUP,
+        0,
+        0,
+        w,
+        h,
+        nullptr,
+        nullptr,
+        hInst,
+        nullptr
+    );
+
+    if (g_overlayWnd) {
+        HDC hdc = GetDC(g_overlayWnd);
+        if (hdc) {
+            PaintLights(g_overlayWnd, hdc, w, h);
+            ReleaseDC(g_overlayWnd, hdc);
+        }
+        if (ShouldShowOverlay(g_overlayWnd)) {
+            ShowWindow(g_overlayWnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (g_overlayWnd) {
+        DestroyWindow(g_overlayWnd);
+        g_overlayWnd = nullptr;
+    }
+    UnregisterClassW(kOverlayClassName, hInst);
+    return 0;
+}
+
+} // namespace
+
+BOOL Wh_ModInit() {
+    g_unloading.store(false);
+    LoadSettings();
+    g_thread = CreateThread(nullptr, 0, OverlayThreadProc, nullptr, 0, &g_threadId);
+    return g_thread != nullptr;
+}
+
+void Wh_ModUninit() {
+    g_unloading.store(true);
+    if (g_threadId != 0) {
+        PostThreadMessageW(g_threadId, WM_QUIT, 0, 0);
+    }
+    if (g_thread != nullptr) {
+        WaitForSingleObject(g_thread, 3000);
+        CloseHandle(g_thread);
+        g_thread = nullptr;
+        g_threadId = 0;
+    }
+}
+
+void Wh_ModSettingsChanged() {
+    LoadSettings();
+    if (g_overlayWnd && g_threadId != 0) {
+        SetTimer(g_overlayWnd, kTimerAnim, g_settings.animationSpeedMs, nullptr);
+        PostMessageW(g_overlayWnd, WM_TIMER, kTimerAnim, 0);
+    }
+}
